@@ -109,6 +109,22 @@ def _server_names(scope, servers):
                f"{hashlib.sha256(f'{scope}:{i}'.encode()).hexdigest()[:8]}" for i, spec in enumerate(servers)}
 
 
+def _selection(raw, empty=None):
+    """A policy's decoded editor MCP selection (``editor_mcp_json``), *empty* when it holds none. A stored
+    selection that is not a JSON object refuses ``storage_unavailable``, like the rest of a corrupt receipt."""
+    if not raw:
+        return empty
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='editor_mcp_json',
+                               detail='the stored editor MCP selection is not valid JSON') from exc
+    if not isinstance(data, dict):
+        raise AuthorityRefusal('storage_unavailable', field='editor_mcp_json',
+                               detail='the stored editor MCP selection is not a JSON object')
+    return data
+
+
 def _frozen_names(data, servers):
     """The names a session's manifest was frozen under; manifests without ``names`` predate them."""
     if 'names' in data:
@@ -236,7 +252,7 @@ def rebind_editor_mcp(authority, sid, policy, servers):
     """``(policy, manifest changed)``: *policy* with its editor selection freshly discovered from
     *servers* under *sid*'s own scope (blocking). A broken server is left out of the frozen selection
     (main skipped it too), so no later execution respawns it."""
-    old = json.loads(policy.editor_mcp_json or 'null')
+    old = _selection(policy.editor_mcp_json)
     toolsets = {name for name in policy.toolsets if not _frozen_toolset(old, name)}
     data = None
     if servers:
@@ -272,7 +288,7 @@ def bind_editor_mcp(authority, sid, policy, servers):
 
 def attach_editor_mcp(authority, policy, servers):
     validate_servers(servers)
-    data = json.loads(policy.editor_mcp_json or '{}')
+    data = _selection(policy.editor_mcp_json, {})
     if not data or not hmac.compare_digest(data['fingerprint'], fingerprint(servers)):
         raise AuthorityRefusal('acp_mcp_policy_conflict')
     borrowed = getattr(authority, '_local_editor_mcp', None)
@@ -313,7 +329,7 @@ def install_editor_mcp(authority, sid, servers):
     """After a committed change: *sid*'s borrowed credentials follow its committed policy (memory only)."""
     from gateway.session_policy import restore_policy
     policy = restore_policy(authority_persistence(authority).bindings.receipt(sid).policy)
-    data = json.loads(policy.editor_mcp_json or '{}')
+    data = _selection(policy.editor_mcp_json, {})
     borrowed = getattr(authority, '_local_editor_mcp', None)
     if borrowed is None:
         borrowed = authority._local_editor_mcp = {}
@@ -342,7 +358,7 @@ async def prepare_editor_mcp(authority, live, payload, prepared, *, servers):
     if old.source != 'acp':
         raise AuthorityRefusal('invalid_params')
     policy, changed = await asyncio.to_thread(rebind_editor_mcp, authority, receipt['session_id'], old, servers)
-    names = json.loads(policy.editor_mcp_json or '{}').get('names', {})
+    names = _selection(policy.editor_mcp_json, {}).get('names', {})
     return _rebind(authority, prepared, old, policy, tools_changed=changed,
                    mcp_servers=[servers[int(i)]['name'] for i in sorted(names, key=int)])
 
@@ -415,7 +431,7 @@ async def _refreeze(authority, ref):
     policy = restore_policy(receipt.policy)
     if not policy.editor_mcp_json:
         return
-    data = json.loads(policy.editor_mcp_json)
+    data = _selection(policy.editor_mcp_json)
     servers = authority._local_editor_mcp.get(data['scope'])
     if servers is None:
         return  # the execution reports launch_credentials_unavailable
@@ -475,7 +491,7 @@ async def prepare_branch_editor(authority, ref, servers, gate):
     if servers is None:
         if not parent.editor_mcp_json:
             return None, None
-        servers = getattr(authority, '_local_editor_mcp', {}).get(json.loads(parent.editor_mcp_json)['scope'])
+        servers = getattr(authority, '_local_editor_mcp', {}).get(_selection(parent.editor_mcp_json)['scope'])
         if servers is None:
             raise AuthorityRefusal('launch_credentials_unavailable')
         servers = json.loads(_json(servers))
@@ -499,7 +515,7 @@ def editor_mcp_scope(authority, policy):
     if not policy.editor_mcp_json:
         yield
         return
-    data = json.loads(policy.editor_mcp_json)
+    data = _selection(policy.editor_mcp_json)
     servers = getattr(authority, '_local_editor_mcp', {}).get(data['scope'])
     if servers is None:
         raise AuthorityRefusal('launch_credentials_unavailable')
